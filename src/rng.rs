@@ -59,6 +59,15 @@ impl Pcg {
     pub fn spin(&mut self, p: f64) -> i8 {
         if self.f64() < p { 1 } else { -1 }
     }
+
+    /// State and stream increment.
+    ///
+    /// A vector step has to start from this generator, not from a second copy of the seeding
+    /// formula. The next lane draw is then [`Self::next_u32`].
+    #[inline]
+    pub(crate) fn state_inc(&self) -> (u64, u64) {
+        (self.state, self.inc)
+    }
 }
 
 #[cfg(test)]

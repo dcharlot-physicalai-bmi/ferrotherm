@@ -13,7 +13,10 @@
 //! * `parallel` — the two checkerboard colours, each colour's rows split across threads.
 //! * `simd` — spins packed one bit per site, 64 sites of one colour to a word. The field is a
 //!   bit-sliced sum of neighbour trits. An even side is required; an odd side is an error, not a
-//!   silent scalar sweep.
+//!   silent scalar sweep. Several rows of one colour are stepped together: eight on x86-64 when
+//!   AVX-512F and AVX-512DQ are present, otherwise four, chosen at runtime. Each row keeps the
+//!   stream keyed by `(seed, sweep, colour, row)`. `sparse_rng` stays one row, because a row that
+//!   resolves early must not draw a word for its neighbour.
 //! * `tiled` — rows visited in bands of [`TILE_ROWS`], so a colour's halo stays in cache.
 //! * `sparse_rng` — the nine acceptance probabilities are a threshold table, and one 64-bit word
 //!   feeds eight sites (eight bit-planes) or sixty-four packed sites (one bit-plane). Comparison
@@ -1348,11 +1351,549 @@ fn field_all_present(up: u64, down: u64, left: u64, right: u64) -> [u64; 4] {
     acc
 }
 
+/// Threshold bit `b` across the nine field classes, as a lane mask.
+#[inline(always)]
+fn threshold_plane(masks: &[u64; 9], bits: u16) -> u64 {
+    let mut tbit = 0u64;
+    if bits & 1 != 0 {
+        tbit |= masks[0];
+    }
+    if bits & 2 != 0 {
+        tbit |= masks[1];
+    }
+    if bits & 4 != 0 {
+        tbit |= masks[2];
+    }
+    if bits & 8 != 0 {
+        tbit |= masks[3];
+    }
+    if bits & 16 != 0 {
+        tbit |= masks[4];
+    }
+    if bits & 32 != 0 {
+        tbit |= masks[5];
+    }
+    if bits & 64 != 0 {
+        tbit |= masks[6];
+    }
+    if bits & 128 != 0 {
+        tbit |= masks[7];
+    }
+    if bits & 256 != 0 {
+        tbit |= masks[8];
+    }
+    tbit
+}
+
+#[inline(always)]
+fn accept_plane(up: u64, open: u64, rand: u64, tbit: u64) -> (u64, u64) {
+    let diff = (rand ^ tbit) & open;
+    (up | (diff & !rand), open & !diff)
+}
+
+/// # Safety
+///
+/// `read` addresses `side * stride` initialised words. `y` is a row of that plane and `w` is a
+/// word of that row.
+#[inline(always)]
+unsafe fn word_acc(
+    read: *const u64,
+    stride: usize,
+    side: usize,
+    y: usize,
+    color: usize,
+    w: usize,
+    nbits: usize,
+    fast_field: bool,
+) -> [u64; 4] {
+    let lo = w * SIMD_LANES;
+    let valid = mask_keep((nbits - lo).min(SIMD_LANES));
+    let missing_left = (y + color).is_multiple_of(2);
+    let same = unsafe { std::slice::from_raw_parts(read.add(y * stride), stride) };
+    let h = horizontal(same, nbits, lo, valid, missing_left);
+    let up_row = if y > 0 {
+        Some(unsafe { std::slice::from_raw_parts(read.add((y - 1) * stride), stride) })
+    } else {
+        None
+    };
+    let (up_b, up_p) = vertical(up_row, lo, nbits, valid);
+    let down_row = if y + 1 < side {
+        Some(unsafe { std::slice::from_raw_parts(read.add((y + 1) * stride), stride) })
+    } else {
+        None
+    };
+    let (dn_b, dn_p) = vertical(down_row, lo, nbits, valid);
+    let covered = up_p & dn_p & h.left_present & h.right_present;
+    if fast_field && covered == valid {
+        field_all_present(up_b, dn_b, h.left, h.right)
+    } else if fast_field {
+        field_planes(
+            up_b,
+            up_p,
+            dn_b,
+            dn_p,
+            h.left,
+            h.left_present,
+            h.right,
+            h.right_present,
+        )
+    } else {
+        let mut acc = [0u64; 4];
+        add_trit(&mut acc, up_b, up_p);
+        add_trit(&mut acc, dn_b, dn_p);
+        add_trit(&mut acc, h.left, h.left_present);
+        add_trit(&mut acc, h.right, h.right_present);
+        acc
+    }
+}
+
+#[inline(always)]
+unsafe fn store_lane(write: *mut u64, y: usize, stride: usize, w: usize, up: u64, valid: u64) {
+    let slot = unsafe { write.add(y * stride + w) };
+    let cur = unsafe { *slot };
+    unsafe {
+        *slot = (cur & !valid) | (up & valid);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_SCALAR_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FORCE_PORTABLE_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(target_arch = "x86_64")]
+fn avx512_rows() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CHOICE: AtomicU8 = AtomicU8::new(0);
+    match CHOICE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let ok = std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512dq");
+            CHOICE.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+            ok
+        }
+    }
+}
+
 /// # Safety
 ///
 /// `write` and `read` each address `side * stride` initialised words, `stride` per row. This call
 /// writes only rows `y0..y1` of `write` and does not read those addresses. `read` is not written.
 unsafe fn simd_rows(
+    write: *mut u64,
+    read: *const u64,
+    stride: usize,
+    side: usize,
+    thresh: &[u32; 9],
+    sel: &[u16; 32],
+    seed: u64,
+    sweep: u64,
+    color: usize,
+    y0: usize,
+    y1: usize,
+    tiled: bool,
+    sparse: bool,
+    fast_field: bool,
+    profile: bool,
+    scratch: &mut SimdScratch,
+    prof: &mut SweepProfile,
+) {
+    #[cfg(test)]
+    if FORCE_SCALAR_ROWS.with(std::cell::Cell::get) {
+        unsafe {
+            simd_rows_scalar(
+                write, read, stride, side, thresh, sel, seed, sweep, color, y0, y1, tiled, sparse,
+                fast_field, profile, scratch, prof,
+            );
+        }
+        return;
+    }
+    // Sparse stops a row when every lane has resolved. The neighbours in a vector step would
+    // keep drawing, which is a different stream.
+    if sparse {
+        unsafe {
+            simd_rows_scalar(
+                write, read, stride, side, thresh, sel, seed, sweep, color, y0, y1, tiled, sparse,
+                fast_field, profile, scratch, prof,
+            );
+        }
+        return;
+    }
+    #[cfg(test)]
+    let portable = FORCE_PORTABLE_ROWS.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let portable = false;
+    #[cfg(target_arch = "x86_64")]
+    if !portable && y1 >= y0.saturating_add(8) && avx512_rows() {
+        unsafe {
+            simd_rows_x8(
+                write, read, stride, side, thresh, sel, seed, sweep, color, y0, y1, tiled,
+                fast_field, profile, scratch, prof,
+            );
+        }
+        return;
+    }
+    if y1 >= y0.saturating_add(4) {
+        unsafe {
+            simd_rows_x4(
+                write, read, stride, side, thresh, sel, seed, sweep, color, y0, y1, tiled,
+                fast_field, profile, scratch, prof,
+            );
+        }
+        return;
+    }
+    unsafe {
+        simd_rows_scalar(
+            write, read, stride, side, thresh, sel, seed, sweep, color, y0, y1, tiled, sparse,
+            fast_field, profile, scratch, prof,
+        );
+    }
+}
+
+/// Four independent row streams, interleaved so the multiplies overlap.
+///
+/// The draws of row `y + i` are exactly `row_rng(seed, sweep, colour, y + i)`. Rows of one
+/// colour do not read each other, so stepping them together does not move the chain.
+///
+/// # Safety
+///
+/// The same contract as [`simd_rows`]. `sparse` is off.
+unsafe fn simd_rows_x4(
+    write: *mut u64,
+    read: *const u64,
+    stride: usize,
+    side: usize,
+    thresh: &[u32; 9],
+    sel: &[u16; 32],
+    seed: u64,
+    sweep: u64,
+    color: usize,
+    y0: usize,
+    y1: usize,
+    tiled: bool,
+    fast_field: bool,
+    profile: bool,
+    scratch: &mut SimdScratch,
+    prof: &mut SweepProfile,
+) {
+    let mut y = y0;
+    while y + 4 <= y1 {
+        let nbits = row_sites(side, y, color);
+        debug_assert!((1..4).all(|i| row_sites(side, y + i, color) == nbits));
+        let nwords = nbits.div_ceil(SIMD_LANES);
+        let mut r0 = row_rng(seed, sweep, color, y);
+        let mut r1 = row_rng(seed, sweep, color, y + 1);
+        let mut r2 = row_rng(seed, sweep, color, y + 2);
+        let mut r3 = row_rng(seed, sweep, color, y + 3);
+        for w in 0..nwords {
+            let valid = mask_keep((nbits - w * SIMD_LANES).min(SIMD_LANES));
+            let mut tmem = clock(profile);
+            let acc = [
+                unsafe { word_acc(read, stride, side, y, color, w, nbits, fast_field) },
+                unsafe { word_acc(read, stride, side, y + 1, color, w, nbits, fast_field) },
+                unsafe { word_acc(read, stride, side, y + 2, color, w, nbits, fast_field) },
+                unsafe { word_acc(read, stride, side, y + 3, color, w, nbits, fast_field) },
+            ];
+            stop_clock(&mut tmem, &mut prof.memory_ns);
+            let mut tfield = clock(profile);
+            let mut masks = [[0u64; 9]; 4];
+            for i in 0..4 {
+                for c in -4..=4 {
+                    masks[i][(c + 4) as usize] = mask_eq(&acc[i], c) & valid;
+                }
+            }
+            stop_clock(&mut tfield, &mut prof.field_ns);
+            let mut trng = clock(profile);
+            let mut up = [0u64; 4];
+            let mut open = [valid; 4];
+            for b in (0..32).rev() {
+                let rand = [
+                    r0.next_u64().reverse_bits(),
+                    r1.next_u64().reverse_bits(),
+                    r2.next_u64().reverse_bits(),
+                    r3.next_u64().reverse_bits(),
+                ];
+                let bits = sel[b];
+                for i in 0..4 {
+                    let tbit = threshold_plane(&masks[i], bits);
+                    let (u, o) = accept_plane(up[i], open[i], rand[i], tbit);
+                    up[i] = u;
+                    open[i] = o;
+                }
+            }
+            prof.rng_words += 32 * 4;
+            for i in 0..4 {
+                unsafe { store_lane(write, y + i, stride, w, up[i], valid) };
+            }
+            stop_clock(&mut trng, &mut prof.rng_ns);
+        }
+        y += 4;
+    }
+    if y < y1 {
+        unsafe {
+            simd_rows_scalar(
+                write, read, stride, side, thresh, sel, seed, sweep, color, y, y1, tiled, false,
+                fast_field, profile, scratch, prof,
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+const PCG_MUL: i64 = 6_364_136_223_846_793_005;
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq")]
+#[inline]
+unsafe fn pcg_next_u32x8(
+    state: &mut std::arch::x86_64::__m512i,
+    inc: std::arch::x86_64::__m512i,
+) -> std::arch::x86_64::__m512i {
+    use std::arch::x86_64::{
+        _mm512_add_epi64, _mm512_and_si512, _mm512_mullo_epi64, _mm512_or_si512, _mm512_set1_epi64,
+        _mm512_sllv_epi64, _mm512_srli_epi64, _mm512_srlv_epi64, _mm512_sub_epi64,
+        _mm512_xor_si512,
+    };
+    let old = *state;
+    *state = _mm512_add_epi64(_mm512_mullo_epi64(old, _mm512_set1_epi64(PCG_MUL)), inc);
+    let mixed = _mm512_xor_si512(_mm512_srli_epi64(old, 18), old);
+    let low = _mm512_and_si512(_mm512_srli_epi64(mixed, 27), _mm512_set1_epi64(0xffff_ffff));
+    let rot = _mm512_srli_epi64(old, 59);
+    let right = _mm512_srlv_epi64(low, rot);
+    let left = _mm512_sllv_epi64(low, _mm512_sub_epi64(_mm512_set1_epi64(32), rot));
+    _mm512_and_si512(_mm512_or_si512(right, left), _mm512_set1_epi64(0xffff_ffff))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq")]
+#[inline]
+unsafe fn pcg_next_u64x8(
+    state: &mut std::arch::x86_64::__m512i,
+    inc: std::arch::x86_64::__m512i,
+) -> std::arch::x86_64::__m512i {
+    use std::arch::x86_64::{_mm512_or_si512, _mm512_slli_epi64};
+    let hi = unsafe { pcg_next_u32x8(state, inc) };
+    let lo = unsafe { pcg_next_u32x8(state, inc) };
+    _mm512_or_si512(_mm512_slli_epi64::<32>(hi), lo)
+}
+
+/// Bit-reverse each lane. Same permutation as [`u64::reverse_bits`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq")]
+#[inline]
+unsafe fn reverse_bits_x8(mut x: std::arch::x86_64::__m512i) -> std::arch::x86_64::__m512i {
+    use std::arch::x86_64::{
+        _mm512_and_si512, _mm512_or_si512, _mm512_set1_epi64, _mm512_slli_epi64, _mm512_srli_epi64,
+    };
+    let swap = |x: std::arch::x86_64::__m512i, mask: i64, shr: u32, shl: u32| {
+        let m = _mm512_set1_epi64(mask);
+        let low = _mm512_and_si512(x, m);
+        let high = match shr {
+            1 => _mm512_srli_epi64::<1>(x),
+            2 => _mm512_srli_epi64::<2>(x),
+            4 => _mm512_srli_epi64::<4>(x),
+            8 => _mm512_srli_epi64::<8>(x),
+            _ => _mm512_srli_epi64::<16>(x),
+        };
+        let high = _mm512_and_si512(high, m);
+        let low = match shl {
+            1 => _mm512_slli_epi64::<1>(low),
+            2 => _mm512_slli_epi64::<2>(low),
+            4 => _mm512_slli_epi64::<4>(low),
+            8 => _mm512_slli_epi64::<8>(low),
+            _ => _mm512_slli_epi64::<16>(low),
+        };
+        _mm512_or_si512(low, high)
+    };
+    x = swap(x, 0x5555_5555_5555_5555, 1, 1);
+    x = swap(x, 0x3333_3333_3333_3333, 2, 2);
+    x = swap(x, 0x0F0F_0F0F_0F0F_0F0F, 4, 4);
+    x = swap(x, 0x00FF_00FF_00FF_00FF, 8, 8);
+    x = swap(x, 0x0000_FFFF_0000_FFFF, 16, 16);
+    _mm512_or_si512(_mm512_slli_epi64::<32>(x), _mm512_srli_epi64::<32>(x))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq")]
+#[inline]
+unsafe fn mask_eq_x8(acc: &[std::arch::x86_64::__m512i; 4], c: i32) -> std::arch::x86_64::__m512i {
+    use std::arch::x86_64::{_mm512_and_si512, _mm512_set1_epi64, _mm512_xor_si512};
+    let bits = (c as u8) & 0x0f;
+    let ones = _mm512_set1_epi64(-1);
+    let mut m = ones;
+    for p in 0..4 {
+        let plane = acc[p];
+        let take = if (bits >> p) & 1 == 1 {
+            plane
+        } else {
+            _mm512_xor_si512(plane, ones)
+        };
+        m = _mm512_and_si512(m, take);
+    }
+    m
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq")]
+unsafe fn decide_x8(
+    state: &mut std::arch::x86_64::__m512i,
+    inc: std::arch::x86_64::__m512i,
+    acc: &[std::arch::x86_64::__m512i; 4],
+    valid: u64,
+    sel: &[u16; 32],
+) -> [u64; 8] {
+    use std::arch::x86_64::{
+        _mm512_and_si512, _mm512_andnot_si512, _mm512_or_si512, _mm512_set1_epi64,
+        _mm512_setzero_si512, _mm512_storeu_si512, _mm512_xor_si512,
+    };
+    let mut masks = [_mm512_setzero_si512(); 9];
+    for c in -4..=4 {
+        masks[(c + 4) as usize] = unsafe { mask_eq_x8(acc, c) };
+    }
+    let mut up = _mm512_setzero_si512();
+    let mut open = _mm512_set1_epi64(valid as i64);
+    let ones = _mm512_set1_epi64(-1);
+    for b in (0..32).rev() {
+        let rand = unsafe { reverse_bits_x8(pcg_next_u64x8(state, inc)) };
+        let bits = sel[b];
+        let mut tbit = _mm512_setzero_si512();
+        for i in 0..9 {
+            if bits & (1u16 << i) != 0 {
+                tbit = _mm512_or_si512(tbit, masks[i]);
+            }
+        }
+        let diff = _mm512_and_si512(_mm512_xor_si512(rand, tbit), open);
+        up = _mm512_or_si512(up, _mm512_and_si512(diff, _mm512_xor_si512(rand, ones)));
+        open = _mm512_andnot_si512(diff, open);
+    }
+    let mut out = [0u64; 8];
+    unsafe {
+        _mm512_storeu_si512(out.as_mut_ptr().cast(), up);
+    }
+    out
+}
+
+/// Eight rows in one AVX-512 step. Each lane is that row's PCG stream.
+///
+/// # Safety
+///
+/// The same contract as [`simd_rows`]. The caller has checked AVX-512F and AVX-512DQ.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq")]
+unsafe fn simd_rows_x8(
+    write: *mut u64,
+    read: *const u64,
+    stride: usize,
+    side: usize,
+    thresh: &[u32; 9],
+    sel: &[u16; 32],
+    seed: u64,
+    sweep: u64,
+    color: usize,
+    y0: usize,
+    y1: usize,
+    tiled: bool,
+    fast_field: bool,
+    profile: bool,
+    scratch: &mut SimdScratch,
+    prof: &mut SweepProfile,
+) {
+    use std::arch::x86_64::_mm512_loadu_si512;
+    let mut y = y0;
+    while y + 8 <= y1 {
+        let nbits = row_sites(side, y, color);
+        debug_assert!((1..8).all(|i| row_sites(side, y + i, color) == nbits));
+        let nwords = nbits.div_ceil(SIMD_LANES);
+        let mut st = [0u64; 8];
+        let mut inc_l = [0u64; 8];
+        for i in 0..8 {
+            let (s, c) = row_rng(seed, sweep, color, y + i).state_inc();
+            st[i] = s;
+            inc_l[i] = c;
+        }
+        let mut state = unsafe { _mm512_loadu_si512(st.as_ptr().cast()) };
+        let inc = unsafe { _mm512_loadu_si512(inc_l.as_ptr().cast()) };
+        for w in 0..nwords {
+            let valid = mask_keep((nbits - w * SIMD_LANES).min(SIMD_LANES));
+            let mut tmem = clock(profile);
+            let mut plane = [[0u64; 8]; 4];
+            for i in 0..8 {
+                let acc =
+                    unsafe { word_acc(read, stride, side, y + i, color, w, nbits, fast_field) };
+                for p in 0..4 {
+                    plane[p][i] = acc[p];
+                }
+            }
+            stop_clock(&mut tmem, &mut prof.memory_ns);
+            let mut tfield = clock(profile);
+            let packed = unsafe {
+                [
+                    _mm512_loadu_si512(plane[0].as_ptr().cast()),
+                    _mm512_loadu_si512(plane[1].as_ptr().cast()),
+                    _mm512_loadu_si512(plane[2].as_ptr().cast()),
+                    _mm512_loadu_si512(plane[3].as_ptr().cast()),
+                ]
+            };
+            stop_clock(&mut tfield, &mut prof.field_ns);
+            let mut trng = clock(profile);
+            let ups = unsafe { decide_x8(&mut state, inc, &packed, valid, sel) };
+            for i in 0..8 {
+                unsafe { store_lane(write, y + i, stride, w, ups[i], valid) };
+            }
+            prof.rng_words += 32 * 8;
+            stop_clock(&mut trng, &mut prof.rng_ns);
+        }
+        y += 8;
+    }
+    if y < y1 {
+        unsafe {
+            simd_rows_x4(
+                write, read, stride, side, thresh, sel, seed, sweep, color, y, y1, tiled,
+                fast_field, profile, scratch, prof,
+            );
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f,avx512dq")]
+unsafe fn pcg_x8_matches_scalar(seed: u64, sweep: u64, color: usize, y0: usize) -> bool {
+    use std::arch::x86_64::{_mm512_loadu_si512, _mm512_storeu_si512};
+    let mut rngs: [Pcg; 8] = core::array::from_fn(|i| row_rng(seed, sweep, color, y0 + i));
+    let mut st = [0u64; 8];
+    let mut inc_l = [0u64; 8];
+    for i in 0..8 {
+        let (s, c) = rngs[i].state_inc();
+        st[i] = s;
+        inc_l[i] = c;
+    }
+    let mut state = unsafe { _mm512_loadu_si512(st.as_ptr().cast()) };
+    let inc = unsafe { _mm512_loadu_si512(inc_l.as_ptr().cast()) };
+    for _ in 0..48 {
+        let got_v = unsafe { pcg_next_u64x8(&mut state, inc) };
+        let mut got = [0u64; 8];
+        unsafe { _mm512_storeu_si512(got.as_mut_ptr().cast(), got_v) };
+        let rev = unsafe { reverse_bits_x8(got_v) };
+        let mut rev_l = [0u64; 8];
+        unsafe { _mm512_storeu_si512(rev_l.as_mut_ptr().cast(), rev) };
+        for i in 0..8 {
+            let want = rngs[i].next_u64();
+            if got[i] != want || rev_l[i] != want.reverse_bits() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// # Safety
+///
+/// `write` and `read` each address `side * stride` initialised words, `stride` per row. This call
+/// writes only rows `y0..y1` of `write` and does not read those addresses. `read` is not written.
+unsafe fn simd_rows_scalar(
     write: *mut u64,
     read: *const u64,
     stride: usize,
@@ -1511,35 +2052,7 @@ fn decide_word(
         if open == 0 {
             continue;
         }
-        let bits = sel[b];
-        let mut tbit = 0u64;
-        if bits & 1 != 0 {
-            tbit |= masks[0];
-        }
-        if bits & 2 != 0 {
-            tbit |= masks[1];
-        }
-        if bits & 4 != 0 {
-            tbit |= masks[2];
-        }
-        if bits & 8 != 0 {
-            tbit |= masks[3];
-        }
-        if bits & 16 != 0 {
-            tbit |= masks[4];
-        }
-        if bits & 32 != 0 {
-            tbit |= masks[5];
-        }
-        if bits & 64 != 0 {
-            tbit |= masks[6];
-        }
-        if bits & 128 != 0 {
-            tbit |= masks[7];
-        }
-        if bits & 256 != 0 {
-            tbit |= masks[8];
-        }
+        let tbit = threshold_plane(&masks, sel[b]);
         let diff = (rand ^ tbit) & open;
         up |= diff & !rand;
         open &= !diff;
@@ -3175,6 +3688,80 @@ mod tests {
             panic!("zero threads was accepted");
         };
         assert!(err.message.contains('0'), "{}", err.message);
+    }
+
+    #[test]
+    fn wide_rows_match_one_row_at_a_time() {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                FORCE_SCALAR_ROWS.with(|c| c.set(false));
+                FORCE_PORTABLE_ROWS.with(|c| c.set(false));
+            }
+        }
+        let run = |side: usize, levers: Levers, threads: usize| {
+            let mut g = OpenIsing::try_new(side, 1.0, 0.3, 99, levers, threads).unwrap();
+            g.set_profile(true);
+            let prof = g.sweeps(2);
+            let energies = g.energies(3, 4, 2);
+            let spins = g.spins().to_vec();
+            (energies, spins, prof.rng_words)
+        };
+        let scalar = |side: usize, levers: Levers| {
+            let _guard = Guard;
+            FORCE_SCALAR_ROWS.with(|c| c.set(true));
+            run(side, levers, 1)
+        };
+        let portable = |side: usize, levers: Levers| {
+            let _guard = Guard;
+            FORCE_PORTABLE_ROWS.with(|c| c.set(true));
+            run(side, levers, 1)
+        };
+        let check = |side: usize, levers: Levers| {
+            let (pe, ps, pw) = portable(side, levers);
+            let (se, ss, sw) = scalar(side, levers);
+            assert_eq!(pe, se, "portable energies side {side} {levers:?}");
+            assert_eq!(ps, ss, "portable spins side {side} {levers:?}");
+            assert_eq!(pw, sw, "portable rng words side {side}");
+            #[cfg(target_arch = "x86_64")]
+            if avx512_rows() {
+                let (ae, aspins, aw) = run(side, levers, 1);
+                assert_eq!(ae, se, "avx energies side {side} {levers:?}");
+                assert_eq!(aspins, ss, "avx spins side {side} {levers:?}");
+                assert_eq!(aw, sw, "avx rng words side {side}");
+                if side >= 64 {
+                    let (te, ts, _) = run(side, Levers::COMBINED, 4);
+                    let (se4, ss4, _) = scalar(side, Levers::COMBINED);
+                    assert_eq!(te, se4, "threaded energies side {side}");
+                    assert_eq!(ts, ss4, "threaded spins side {side}");
+                }
+            }
+        };
+        #[cfg(target_arch = "x86_64")]
+        if avx512_rows() {
+            assert!(
+                unsafe { pcg_x8_matches_scalar(0x5A17, 3, 1, 10) },
+                "eight PCG lanes must be row_rng().next_u64(), bit-reversed the same way"
+            );
+        }
+        for side in [8usize, 18, 64, 66, 130, 256] {
+            check(
+                side,
+                Levers {
+                    simd: true,
+                    incremental: true,
+                    ..Levers::SCALAR
+                },
+            );
+            check(
+                side,
+                Levers {
+                    simd: true,
+                    ..Levers::SCALAR
+                },
+            );
+            check(side, Levers::COMBINED);
+        }
     }
 
     #[test]
