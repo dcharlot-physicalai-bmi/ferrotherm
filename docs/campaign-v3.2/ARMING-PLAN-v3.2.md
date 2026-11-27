@@ -213,7 +213,12 @@ and must not overlap on a host. Campaign receipts are the fixed arm only
 and cannot sign the bias. The pair is not quiet-host leadership evidence
 against THRML.
 
-The design does not predeclare which workstream runs first after resume.
+When David says resume, the COST-bug bias-pair
+(`docs/campaign-v3.2/PREDECLARATION-cost-bias-pair.md`) runs first, then
+the v3.2 campaign. Both run under `/tmp/bmi-energy.lock` and never
+overlap. The pair is small and settles whether any bug-era row needs a
+correction before new data accumulates. This order was decided by bmi-0
+on 2026-11-27 after `67b9c93c`, before any energy data.
 If only one host is run, it is `framework-128gb-0000`. Further hosts are
 replications. A finished pair on a host does not arm the campaign, and a
 finished campaign does not complete the pair.
@@ -594,7 +599,12 @@ the energy lock.
 10. The v3.2 binary sha256 on each host (must be recorded at build time).
 11. Current OS patch on the M5 (last provenance: macOS 27.2.1, build
     26B131, 2026-11-13).
-12. Order of the bias-pair vs this campaign after resume (not
-    predeclared; they must not overlap).
+12. Order of the bias-pair vs this campaign after resume is decided, not
+    open. When David says resume, the COST-bug bias-pair
+    (`docs/campaign-v3.2/PREDECLARATION-cost-bias-pair.md`) runs first,
+    then the v3.2 campaign. Both run under `/tmp/bmi-energy.lock` and
+    never overlap. The pair is small and settles whether any bug-era row
+    needs a correction before new data accumulates. Decided by bmi-0 on
+    2026-11-27 after `67b9c93c`, before any energy data.
 
 Nothing in this file is armed.
